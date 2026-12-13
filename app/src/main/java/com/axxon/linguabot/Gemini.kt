@@ -106,8 +106,10 @@ object Gemini {
                     acceptedChoice[model] = choice
                     return@withContext parseResponse(text)
                 }
-                // This model doesn't accept that thinking setting: try the next one.
-                if (code == 400 && choice < LAST_CHOICE && text.contains("thinking", ignoreCase = true)) {
+                // A 400 that isn't about the key means this model doesn't accept that thinking
+                // setting (Google often just says "invalid argument"): try the next one, and in
+                // the end none at all.
+                if (code == 400 && choice < LAST_CHOICE && !isKeyProblem(text)) {
                     choice++
                     continue
                 }
@@ -148,6 +150,9 @@ object Gemini {
         }
     }
 
+    private fun isKeyProblem(body: String): Boolean =
+        body.contains("API_KEY", ignoreCase = true) || body.contains("API key", ignoreCase = true)
+
     private fun friendlyError(code: Int, body: String): String {
         val msg = try {
             JSONObject(body).getJSONObject("error").optString("message")
@@ -155,7 +160,9 @@ object Gemini {
             body.take(200)
         }
         return when (code) {
-            400, 401, 403 -> "The Gemini key doesn't work. Check it in the menu ☰. ($msg)"
+            401, 403 -> "The Gemini key doesn't work. Check it in the menu ☰. ($msg)"
+            400 -> if (isKeyProblem(body)) "The Gemini key doesn't work. Check it in the menu ☰. ($msg)"
+                   else "The AI didn't accept the request: $msg"
             404 -> "AI model not found. Check the model name in the menu ☰. ($msg)"
             429 -> "Free limit reached for now. Wait a minute and try again."
             else -> "AI error $code: $msg"
