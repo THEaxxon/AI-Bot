@@ -3,6 +3,8 @@
 A cute talking robot for Android that teaches you languages by voice.
 Tap the robot → talk → it answers out loud and shows the phrase, how to pronounce it, and what it means.
 
+![Preview of the app screens](docs/preview.png)
+
 ```
  ☰
         ( ▯   ▯ )        ← tap the robot to start / stop listening
