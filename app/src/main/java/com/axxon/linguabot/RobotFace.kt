@@ -29,11 +29,11 @@ import kotlinx.coroutines.delay
 import kotlin.math.min
 import kotlin.random.Random
 
-private val Ink = Color(0xFF2B2B33)
 
 /** A round robot face with two oval eyes. It blinks, listens, thinks and bounces while talking. */
 @Composable
-fun RobotFace(mode: Mode, level: Float, onTap: () -> Unit, modifier: Modifier = Modifier) {
+fun RobotFace(mode: Mode, level: Float, dark: Boolean, onTap: () -> Unit, modifier: Modifier = Modifier) {
+    val ink = if (dark) Color(0xFFF2F0F7) else Color(0xFF2B2B33)
     // Blinking now and then.
     val blink = remember { Animatable(1f) }
     LaunchedEffect(Unit) {
@@ -57,7 +57,12 @@ fun RobotFace(mode: Mode, level: Float, onTap: () -> Unit, modifier: Modifier = 
     )
 
     val fill by animateColorAsState(
-        when (mode) {
+        if (dark) when (mode) {
+            Mode.Idle -> Color(0xFF2C2C36)
+            Mode.Listening -> Color(0xFF1F3B52)
+            Mode.Thinking -> Color(0xFF4A4020)
+            Mode.Speaking -> Color(0xFF4D2838)
+        } else when (mode) {
             Mode.Idle -> Color(0xFFFFFFFF)
             Mode.Listening -> Color(0xFFDDF1FF)
             Mode.Thinking -> Color(0xFFFFF4D6)
@@ -88,7 +93,7 @@ fun RobotFace(mode: Mode, level: Float, onTap: () -> Unit, modifier: Modifier = 
         }
 
         drawCircle(fill, radius = r, center = c)
-        drawCircle(Ink, radius = r, center = c, style = Stroke(width = r * 0.035f))
+        drawCircle(ink, radius = r, center = c, style = Stroke(width = r * 0.035f))
 
         // Eyes look around while thinking.
         val look = if (mode == Mode.Thinking) Offset(wave * r * 0.10f, -r * 0.06f) else Offset.Zero
@@ -98,7 +103,7 @@ fun RobotFace(mode: Mode, level: Float, onTap: () -> Unit, modifier: Modifier = 
             val ex = c.x + side * r * 0.30f + look.x
             val ey = c.y - r * 0.10f + look.y
             drawRoundRect(
-                color = Ink,
+                color = ink,
                 topLeft = Offset(ex - eyeW / 2f, ey - eyeH / 2f),
                 size = Size(eyeW, eyeH),
                 cornerRadius = CornerRadius(eyeW / 2f, eyeW / 2f),

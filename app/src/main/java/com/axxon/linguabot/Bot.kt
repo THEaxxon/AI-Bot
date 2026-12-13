@@ -3,6 +3,7 @@ package com.axxon.linguabot
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.SpeechRecognizer
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -18,6 +19,7 @@ enum class Mode { Idle, Listening, Thinking, Speaking }
 /** The robot's brain: listen → ask the AI → show + speak → listen again, until you tap to stop. */
 class Bot(context: Context, private val scope: CoroutineScope) {
     private val prefs = Prefs(context)
+    private val store = ChatStore(context)
     private val main = Handler(Looper.getMainLooper())
 
     var mode by mutableStateOf(Mode.Idle); private set
@@ -26,11 +28,19 @@ class Bot(context: Context, private val scope: CoroutineScope) {
     var lesson by mutableStateOf<Lesson?>(null); private set
     var heard by mutableStateOf(""); private set
     var error by mutableStateOf<String?>(null)
+    /** How long the last answer took, in seconds (shown small on screen). */
+    var lastSeconds by mutableStateOf<Float?>(null); private set
 
     var pair by mutableStateOf(pairById(prefs.pairId)); private set
     var micTarget by mutableStateOf(prefs.micTarget); private set
     var apiKey by mutableStateOf(prefs.apiKey); private set
     var model by mutableStateOf(prefs.model); private set
+    var theme by mutableStateOf(prefs.theme); private set
+
+    /** The last talks, newest first (the current one included once it has an answer). */
+    var recent by mutableStateOf<List<Chat>>(emptyList()); private set
+    var currentId by mutableStateOf(newChatId()); private set
+    private var currentTitle = ""
 
     private val history = mutableListOf<Turn>()
     private var job: Job? = null
@@ -43,15 +53,66 @@ class Bot(context: Context, private val scope: CoroutineScope) {
     )
     private val mouth = Mouth(context)
 
+    init {
+        // Continue where you left off.
+        recent = store.load()
+        recent.firstOrNull()?.let { load(it) }
+    }
+
     // ---- settings ----
     fun choosePair(p: LangPair) {
         if (p.id == pair.id) return
-        stop(); pair = p; prefs.pairId = p.id; clearChat()
+        newLesson()
+        pair = p
+        prefs.pairId = p.id
     }
     fun chooseMicTarget(target: Boolean) { micTarget = target; prefs.micTarget = target }
     fun saveKey(k: String) { prefs.apiKey = k; apiKey = prefs.apiKey }
-    fun saveModel(m: String) { prefs.model = m; model = prefs.model }
-    fun clearChat() { history.clear(); lesson = null; heard = ""; error = null }
+    fun chooseModel(m: String) { prefs.model = m; model = m }
+    fun chooseTheme(t: String) { prefs.theme = t; theme = t }
+
+    // ---- recent talks ----
+    /** Starts an empty talk. The previous one stays in "Recent". */
+    fun newLesson() {
+        stop()
+        currentId = newChatId()
+        currentTitle = ""
+        history.clear()
+        lesson = null
+        heard = ""
+        error = null
+        lastSeconds = null
+    }
+
+    fun openChat(id: String) {
+        if (id == currentId) return
+        val chat = recent.firstOrNull { it.id == id } ?: return
+        stop()
+        load(chat)
+    }
+
+    private fun load(c: Chat) {
+        pair = pairById(c.pairId)
+        prefs.pairId = pair.id
+        history.clear()
+        history.addAll(c.turns)
+        lesson = c.lesson
+        heard = c.heard
+        currentId = c.id
+        currentTitle = c.title
+        error = null
+        lastSeconds = null
+    }
+
+    private fun saveCurrent() {
+        if (history.none { it.role == "model" }) return
+        if (currentTitle.isBlank()) {
+            currentTitle = history.firstOrNull { it.role == "user" }?.text?.take(48) ?: "Lesson"
+        }
+        val chat = Chat(currentId, pair.id, currentTitle, System.currentTimeMillis(), history.toList(), lesson, heard)
+        recent = (listOf(chat) + recent.filter { it.id != currentId }).take(MAX_RECENT)
+        store.save(recent)
+    }
 
     /** Warning text if the phone is missing something the robot needs. */
     fun missingVoiceWarning(): String? = when {
@@ -112,13 +173,16 @@ class Bot(context: Context, private val scope: CoroutineScope) {
         while (history.size > 30) history.removeAt(0)
         while (history.isNotEmpty() && history.first().role != "user") history.removeAt(0)
 
+        val started = SystemClock.elapsedRealtime()
         job = scope.launch {
             var ok = false
             try {
                 val l = Gemini.ask(apiKey, model, pair, history.toList())
+                lastSeconds = (SystemClock.elapsedRealtime() - started) / 1000f
                 history.add(Turn("model", l.raw))
                 ok = true
                 lesson = l
+                saveCurrent()
                 if (active) speak(l)
             } catch (e: CancellationException) {
                 throw e

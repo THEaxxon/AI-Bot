@@ -7,6 +7,7 @@ import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 
 /** One message in the conversation. role is "user" or "model". */
 data class Turn(val role: String, val text: String)
@@ -43,57 +44,90 @@ object Gemini {
         "say": what you say to the learner in ${p.nativeName}, 1 to 3 short sentences.
     """.trimIndent()
 
+    // Ways to tell the AI to think less, fastest first. Different Gemini versions accept
+    // different settings; we try them in order and remember which one the model accepts.
+    private fun thinkingConfig(choice: Int): JSONObject? = when (choice) {
+        0 -> JSONObject().put("thinkingBudget", 0)
+        1 -> JSONObject().put("thinkingLevel", "minimal")
+        2 -> JSONObject().put("thinkingLevel", "low")
+        else -> null
+    }
+    private const val LAST_CHOICE = 3
+    private val acceptedChoice = ConcurrentHashMap<String, Int>()
+
+    private fun buildBody(pair: LangPair, history: List<Turn>, thinking: JSONObject?): JSONObject {
+        val contents = JSONArray()
+        for (t in history) {
+            contents.put(
+                JSONObject()
+                    .put("role", t.role)
+                    .put("parts", JSONArray().put(JSONObject().put("text", t.text)))
+            )
+        }
+        val config = JSONObject()
+            .put("responseMimeType", "application/json")
+            .put("temperature", 0.7)
+        if (thinking != null) config.put("thinkingConfig", thinking)
+        return JSONObject()
+            .put(
+                "systemInstruction",
+                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt(pair))))
+            )
+            .put("contents", contents)
+            .put("generationConfig", config)
+    }
+
+    private fun post(apiKey: String, model: String, body: JSONObject): Pair<Int, String> {
+        val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+        val conn = url.openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 15_000
+            conn.readTimeout = 60_000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.setRequestProperty("x-goog-api-key", apiKey)
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+            return code to text
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     suspend fun ask(apiKey: String, model: String, pair: LangPair, history: List<Turn>): Lesson =
         withContext(Dispatchers.IO) {
-            val contents = JSONArray()
-            for (t in history) {
-                contents.put(
-                    JSONObject()
-                        .put("role", t.role)
-                        .put("parts", JSONArray().put(JSONObject().put("text", t.text)))
-                )
-            }
-            val body = JSONObject()
-                .put(
-                    "systemInstruction",
-                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt(pair))))
-                )
-                .put("contents", contents)
-                .put(
-                    "generationConfig",
-                    JSONObject().put("responseMimeType", "application/json").put("temperature", 0.7)
-                )
-
-            val url = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
-            val conn = url.openConnection() as HttpURLConnection
-            try {
-                conn.requestMethod = "POST"
-                conn.connectTimeout = 15_000
-                conn.readTimeout = 60_000
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                conn.setRequestProperty("x-goog-api-key", apiKey)
-                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-
-                val code = conn.responseCode
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
-                if (code !in 200..299) throw IOException(friendlyError(code, text))
-
-                val parts = JSONObject(text)
-                    .getJSONArray("candidates").getJSONObject(0)
-                    .getJSONObject("content").getJSONArray("parts")
-                val answer = buildString {
-                    for (i in 0 until parts.length()) {
-                        val part = parts.getJSONObject(i)
-                        if (!part.optBoolean("thought", false)) append(part.optString("text"))
-                    }
+            var choice = acceptedChoice[model] ?: 0
+            while (true) {
+                val (code, text) = post(apiKey, model, buildBody(pair, history, thinkingConfig(choice)))
+                if (code in 200..299) {
+                    acceptedChoice[model] = choice
+                    return@withContext parseResponse(text)
                 }
-                parseLesson(answer)
-            } finally {
-                conn.disconnect()
+                // This model doesn't accept that thinking setting: try the next one.
+                if (code == 400 && choice < LAST_CHOICE && text.contains("thinking", ignoreCase = true)) {
+                    choice++
+                    continue
+                }
+                throw IOException(friendlyError(code, text))
+            }
+            throw IllegalStateException()
+        }
+
+    private fun parseResponse(text: String): Lesson {
+        val parts = JSONObject(text)
+            .getJSONArray("candidates").getJSONObject(0)
+            .getJSONObject("content").getJSONArray("parts")
+        val answer = buildString {
+            for (i in 0 until parts.length()) {
+                val part = parts.getJSONObject(i)
+                if (!part.optBoolean("thought", false)) append(part.optString("text"))
             }
         }
+        return parseLesson(answer)
+    }
 
     private fun parseLesson(answer: String): Lesson {
         val cleaned = answer.trim()
